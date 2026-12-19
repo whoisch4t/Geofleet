@@ -1,0 +1,14 @@
+syntax = "proto3";
+
+package geofleet.v1;
+
+option go_package = "geofleet/internal/pb;pb";
+
+message Position {
+  string vehicle_id = 1;
+  double lat = 2;
+  double lng = 3;
+  uint64 epoch = 4;
+  uint64 seq = 5;
+  int64 time_unix_nano = 6;
+}
