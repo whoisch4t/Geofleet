@@ -14,11 +14,49 @@ import (
 	"geofleet/internal/geo"
 )
 
-func ev(name string, left bool) event { return event{frag: []byte(name), left: left} }
+func ev(name string, left bool) *event { return &event{frag: []byte(name), left: left} }
+
+type named struct {
+	*queue
+	es map[string]*entry
+}
+
+func testQueue(limit int) named { return named{newQueue(limit), map[string]*entry{}} }
+
+func (q named) put(id string, ev *event, now time.Time) outcome {
+	if q.es[id] == nil {
+		q.es[id] = &entry{t: &track{id: id}}
+	}
+	return q.queue.put(q.es[id], ev, now)
+}
+
+func TestQueueLeaving(t *testing.T) {
+	now := time.Now()
+	q := testQueue(2)
+	q.put("a", ev("a1", false), now)
+	if q.leaving(&track{id: "a"}) != nil {
+		t.Fatal("a position is listed as leaving")
+	}
+	q.put("a", ev("aL", true), now)
+	if q.leaving(&track{id: "a"}) != q.es["a"] {
+		t.Fatal("queued left not found")
+	}
+	q.put("a", ev("a2", false), now)
+	if q.leaving(&track{id: "a"}) != nil {
+		t.Fatal("a position after left is still listed as leaving")
+	}
+	q.put("a", ev("aL", true), now)
+	if _, items, _ := q.take(nil, 9); len(items) != 1 || !items[0].left {
+		t.Fatalf("took %v", items)
+	}
+	if q.leaving(&track{id: "a"}) != nil || q.size() != 0 {
+		t.Fatal("a sent left is still listed")
+	}
+}
 
 func TestQueueRules(t *testing.T) {
 	now := time.Now()
-	q := newQueue(3)
+	q := testQueue(3)
 	if q.put("a", ev("a1", false), now) != queued || q.put("b", ev("b1", false), now) != queued {
 		t.Fatal("first puts not queued")
 	}
@@ -66,7 +104,7 @@ func TestQueueRules(t *testing.T) {
 }
 
 func TestQueueOrderAndCompaction(t *testing.T) {
-	q := newQueue(1 << 20)
+	q := testQueue(1 << 20)
 	now := time.Now()
 	next := 0
 	var want []int
@@ -176,7 +214,7 @@ func TestFrameFitsLimit(t *testing.T) {
 		p.ID = id
 		items := make([]item, 1000)
 		for i := range items {
-			items[i] = item{id: id, event: event{frag: posFrag(p)}}
+			items[i] = item{id: id, event: &event{frag: posFrag(p)}}
 		}
 		total := 0
 		for len(items) > 0 {

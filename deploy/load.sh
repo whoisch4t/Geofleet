@@ -18,7 +18,7 @@ up() {
 metric() { curl -s "http://$1/metrics" | awk -v n="$2" '$1 == n { print $2 }'; }
 
 fresh() {
-  docker compose down -v >/dev/null 2>&1 || true
+  docker compose --profile ha down -v >/dev/null 2>&1 || true
   docker compose up -d nats osrm ingest >/dev/null 2>&1
   up localhost:9101/healthz
 }
@@ -179,8 +179,13 @@ wsfresh() {
 }
 
 restart() {
-  local how=$1 file=$2
+  local how=$1 file=$2 ha=${3:-}
   wsfresh
+  if [[ $ha ]]; then
+    docker compose --profile ha up -d gateway2 lb >/dev/null 2>&1
+    up localhost:9104/healthz
+    sleep 5
+  fi
   (
     sleep 60
     local t0 t1
@@ -195,7 +200,7 @@ restart() {
     t1=$(date +%s.%N)
     echo "gateway_$how unavailable_s $(python -c "print(f'{$t1 - $t0:.1f}')")" >>"$m3/${file%.txt}.down"
   ) &
-  wsrun "$file" -clients 10000 -rate 1000 -mix street:1 -warmup 20s -window 90s -metrics ""
+  wsrun "$file" -clients 10000 -rate 1000 -mix street:1 -warmup 20s -window 90s -metrics "" ${ha:+-url ws://lb:8080/ws}
   wait
   cat "$m3/${file%.txt}.down" >>"$m3/$file"
   rm -f "$m3/${file%.txt}.down"
@@ -232,13 +237,17 @@ ws() {
       [[ ${ONLY:-} == kill ]] || restart graceful ws-restart-graceful.txt
       restart kill ws-restart-kill.txt
       ;;
+    ws-ha)
+      restart graceful ws-ha-graceful.txt ha
+      restart kill ws-ha-kill.txt ha
+      ;;
   esac
 }
 
 case "${1:-all}" in
-  ws-1k | ws-10k | ws-10k-flush | ws-slow | ws-restart) ws "$1" ;;
+  ws-1k | ws-10k | ws-10k-flush | ws-slow | ws-restart | ws-ha) ws "$1" ;;
   ws-all)
-    for s in ws-1k ws-10k ws-10k-flush ws-slow ws-restart; do ws "$s"; done
+    for s in ws-1k ws-10k ws-10k-flush ws-slow ws-restart ws-ha; do ws "$s"; done
     ;;
   steady)
     steady 1000 120s 0 steady-1000.txt

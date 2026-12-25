@@ -166,9 +166,12 @@ func (r *rig) consistent() {
 
 func (g *Gateway) audit() []string {
 	var out []string
+	held := 0
 	for c := range g.clients {
-		for id := range c.members {
-			if _, ok := g.watch[id][c]; !ok {
+		held += len(c.members)
+		for i, e := range c.members {
+			id := e.t.id
+			if e.c != c || int(e.pos) != i || g.watch[id] != e.t || int(e.slot) >= len(e.t.links) || e.t.links[e.slot] != e {
 				out = append(out, fmt.Sprintf("member %s of a client is missing from watch", id))
 			}
 			if p, ok := g.idx.Get(id); !ok || !c.box.has(p.Lat, p.Lng) {
@@ -187,17 +190,21 @@ func (g *Gateway) audit() []string {
 		}
 	}
 	for id, w := range g.watch {
-		if len(w) == 0 {
+		if len(w.links) == 0 {
 			out = append(out, "empty watch set for "+id)
 		}
-		for c := range w {
-			if _, ok := c.members[id]; !ok {
+		for _, e := range w.links {
+			c := e.c
+			if int(e.pos) >= len(c.members) || c.members[e.pos] != e {
 				out = append(out, "watch entry without membership for "+id)
 			}
 			if _, ok := g.clients[c]; !ok {
 				out = append(out, "watch entry for a removed client")
 			}
 		}
+	}
+	if held != g.members {
+		out = append(out, fmt.Sprintf("%d members counted, clients hold %d", g.members, held))
 	}
 	n := 0
 	for _, s := range g.subs {
@@ -852,7 +859,13 @@ func TestShutdownAndRestart(t *testing.T) {
 		c.subscribe(1, boxA)
 		cs = append(cs, c)
 	}
+	if r.g.Closing() {
+		t.Fatal("running gateway reports that it is closing")
+	}
 	r.end()
+	if !r.g.Closing() {
+		t.Fatal("stopped gateway does not report that it is closing")
+	}
 	for _, c := range cs {
 		select {
 		case err := <-c.done:

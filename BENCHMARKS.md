@@ -126,8 +126,8 @@ The means are within 3%. The p99 is 5–10% higher. This was not investigated fu
 - Same host and stack as milestone 2, plus the gateway container (4 CPUs, 2 GB) and the
   load client `cmd/wsload` in its own container without limits. 20,000 simulated
   vehicles at one position per second throughout.
-- `bash deploy/load.sh ws-1k|ws-10k|ws-10k-flush|ws-slow|ws-restart` starts a fresh stack
-  per scenario, waits 30 s, ramps the clients up, waits 20 s and measures a window.
+- `bash deploy/load.sh ws-1k|ws-10k|ws-10k-flush|ws-slow|ws-restart|ws-ha` starts a fresh
+  stack per scenario, waits 30 s, ramps the clients up, waits 20 s and measures a window.
 - Viewports: street 0.004° × 0.005° (about 440 × 420 m), district 0.03° × 0.04°, city
   the whole region. Placed at random in the region, or with `-overlap` all centred on
   Eminönü (41.0082, 28.9784).
@@ -141,14 +141,67 @@ The means are within 3%. The p99 is 5–10% higher. This was not investigated fu
   stats` samples for every container.
 - CPU budget: the gateway had 4 CPUs of its own, and NATS (2 CPUs) and ingest (2 CPUs)
   ran in their own containers, so the system under test is larger than the gateway's 4
-  CPUs. In the 1k run the `docker stats` means were gateway 3.12, NATS 0.95 and ingest
-  0.21 cores, 4.28 together, plus 0.31 for the simulator.
-- The load client shares the host. wsload's `docker stats` mean was 3.2–4.2 cores in
-  most runs, and lower (0.39–2.13) in the 10k one-point run and the two 10k 80/19/1 runs
-  in which the gateway stalled. The per-run figures are at the end of each raw file.
+  CPUs. In the 1k run the `docker stats` means were gateway 2.28, NATS 0.90 and ingest
+  0.21 cores, 3.39 together, plus 0.29 for the simulator. In the 10k street run they were
+  3.48, 0.84 and 0.18, 4.50 together.
+- The load client shares the host. In the runs of the results table wsload's `docker
+  stats` mean was 2.6–5.2 cores, and 0.37 in the 10k one-point run.
 - Each M3 scenario was run once. The numbers below are from single runs, not ranges.
 
-### Results after the routing change
+### Results
+
+Measured with the load-adaptive write interval (`-flush-max 150ms`), the membership record
+and `GOMEMLIMIT=1700MiB`, all described in ADR 0003. Windows are 120 s, and 60 s for the
+80/19/1 mix at 10,000 clients.
+
+| Scenario | Clients | Vehicle events delivered/s | e2e producer → client p50 / p95 / p99 / p99.9 | Gateway CPU (of 4) | Gateway RSS | Positions applied/s |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1k, 80 % street, 19 % district, 1 % city | 1,000 | 418,971 | 3.4 / 5.7 / 9.9 / 42.5 ms | 2.31 | 156 MB | 20,001 |
+| 1k, same mix, all centred on one point | 1,000 | 362,844 | 3.3 / 5.7 / 12.3 / 43.0 ms | 1.98 | 153 MB | 20,000 |
+| 10k street | 10,000 | 160,476 | 23.1 / 84.0 / 118.1 / 156.7 ms | 3.50 | 764 MB | 20,004 |
+| 10k street, all on one point | 10,000 | 2,980 | 46.6 / 85.1 / 115.0 / 138.0 ms | 0.55 | 729 MB | 19,990 |
+| 10k, 95 % street, 5 % district | 10,000 | 784,258 | 40.5 / 116.4 / 155.3 / 199.5 ms | 2.81 | 851 MB | 20,002 |
+| 10k, 80/19/1 mix | 10,000 | 2,232,970 | over 10 s | 3.07 | 1,264 MB | 9,865 |
+
+In every run: 0 sequence gaps, 0 positions outside a viewport, 0 order violations, 0
+malformed messages and 0 disconnects. No position was dropped inside a window.
+
+- 10,000 clients with street viewports, or with the 95/5 mix, keep up with the 20,000
+  positions/s stream, and p99 stays below the 250 ms target. The street run used 3.50 of
+  the gateway's 4 cores, so little is left at this load.
+- The 80/19/1 mix at 10,000 clients still does not work. The gateway applied 9,865 of
+  20,000 positions/s and ran tens of seconds behind the stream (stored → gateway p50
+  32.5 s), and that delay has no upper bound while the load lasts. Delivering everything
+  would take about 4 million events/s, ten times the 1k run. The gateway delivered 2.2
+  million. It stayed below its memory limit, kept answering its metrics endpoint and lost
+  no client. 13,691 positions were dropped before the window, while clients were connecting.
+- 50,000 clients were not run.
+
+### Two gateways, one restarted
+
+`bash deploy/load.sh ws-ha`: 10,000 street clients connect through HAProxy to two gateways,
+5,000 on each. 60 s into the run one gateway is restarted. Each gateway has its own 4 CPUs
+and 2 GB, and HAProxy has no limit (mean 2.6 cores). 90 s windows that include the restart.
+The client's reconnect policy is the one described under the single-gateway restart below.
+
+| How | Gateway unavailable | Clients disconnected | Failed dials | Back and subscribed | Disconnect → subscribed p50 / p95 / p99 / max | e2e p50 / p95 / p99 / p99.9 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `docker compose restart` | 4.8 s | 5,000 | 0 | 5,000 | 1.34 / 1.70 / 1.85 / 2.09 s | 60.4 / 149.9 / 412.1 / 1,040.3 ms |
+| `docker compose kill` + `start` | 4.7 s | 5,000 | 0 | 5,000 | 1.15 / 1.70 / 1.83 / 2.00 s | 63.2 / 156.5 / 555.2 / 1,255.4 ms |
+
+- The 5 s reconnect target is met with two gateways: the clients of the stopped gateway move
+  to the other one and do not wait for the restart.
+- The e2e p99 of these windows is above 250 ms. The window contains the 5,000
+  reconnects; it was not split into the time before, during and after them.
+- No sequence gaps, no positions outside a viewport, no order violations. Positions
+  published between a client's disconnect and its new subscription are not replayed. The
+  client gets a new snapshot.
+- HAProxy is a single instance. Its own failure was not tested.
+
+### Before the adaptive write interval
+
+Results of the previous version: fixed write interval, separate membership maps, no
+`GOMEMLIMIT`. They are kept as the baseline for the table above.
 
 | Scenario | Clients | Vehicle events delivered/s | e2e producer → client p50 / p95 / p99 / p99.9 | Gateway CPU (of 4) | Gateway RSS | Positions applied/s |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -172,15 +225,14 @@ for the container, because there the two differ: Docker reported 2,048 MB, the 2
 container limit, while the gateway's metric peaked at 2,108 and 2,110 MB. The two
 sources were not reconciled.
 
-- 1,000 clients work. At 420,000 vehicle events/s the gateway keeps up with the
-  stream, p99 from producer to client is 21 ms, and the 250 ms target holds with margin.
+- 1,000 clients worked. At 420,000 vehicle events/s the gateway kept up with the
+  stream, p99 from producer to client was 21 ms, and the 250 ms target held with margin.
   Stages at 1k: publish → stored p99 4 ms, stored → gateway p99 13 ms, gateway queue
   p99 5.03 ms.
-- 10,000 clients do not work with the gateway on 4 CPUs, except when they all watch the
+- 10,000 clients did not work with the gateway on 4 CPUs, except when they all watched the
   same place.
-  With spread street viewports the gateway applies 14,000–15,000 of 20,000 positions/s,
-  falls behind the stream by tens of seconds and stays behind. The 50,000-viewer target
-  is therefore not met, and was not run.
+  With spread street viewports the gateway applied 14,000–15,000 of 20,000 positions/s,
+  fell behind the stream by tens of seconds and stayed behind.
 - With the 80/19/1 mix at 10k clients the gateway reached its 2 GB memory limit and
   stopped answering its metrics endpoint. 7,535 clients were disconnected during the
   60.5 s window. wsload read the cause counts later, when it printed the report, and by
@@ -188,7 +240,8 @@ sources were not reconciled.
   9 closes with code 1000. The gateway sends 1001 both for a missed pong and for
   shutdown, and wsload records only the code, so these numbers do not say how many were
   ping timeouts. The container was not OOM-killed. The queue limit is per client (4096
-  vehicles), so 10,000 clients have no overall memory bound: this is an open defect.
+  vehicles), so 10,000 clients had no overall memory bound. The current version has two
+  (ADR 0003, "Total memory").
 - `-flush 100ms` changed little: a street client gets about 12 events/s, so it was
   already near one event per write. The profile below shows where the time goes; what
   remains per connection at 10k clients beyond the writes was not isolated.
@@ -220,30 +273,42 @@ At 1,000 clients the change lowered e2e p99 from 30.4 to 21.0 ms and gateway CPU
 1,000 clients with the 80/19/1 mix, 20 % of them sleeping 250 ms after every message (at most
 4 messages/s). 60 s windows.
 
+Current version:
+
+| `-queue` | Delivered/s | e2e p99 | Dropped | Coalesced | Slow disconnects | Ping-timeout closes | Queued across clients, max | Gateway RSS |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 256 | 331,361 | 33.2 ms | 379,505 | 243,073 | 38 | 139 | 13,281 | 150 MB |
+| 4096 | 330,343 | 21.7 ms | 385,615 | 240,384 | 40 | 143 | 11,084 | 149 MB |
+| 16384 | 332,223 | 87.7 ms | 501,028 | 329,690 | 53 | 140 | 14,100 | 151 MB |
+
+Previous version (before the adaptive write interval):
+
 | `-queue` | Delivered/s | e2e p99 | Dropped | Coalesced | Slow disconnects | Ping-timeout closes | Queued across clients, max | Gateway RSS |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 256 | 331,485 | 40.1 ms | 400,127 | 194,659 | 18 | 137 | 16,993 | 239 MB |
 | 4096 | 330,543 | 54.7 ms | 336,440 | 184,795 | 23 | 141 | 10,461 | 233 MB |
 | 16384 | 331,296 | 25.2 ms | 482,692 | 198,773 | 18 | 139 | 17,562 | 240 MB |
 
-- Total delivered events fell from 418,864/s to about 331,000/s. wsload does not split
-  delivery or latency between fast and slow clients, so how much of the drop is on the
-  slow 20 % was not measured. e2e p95 was 9.4–9.9 ms, against 11.6 ms without slow
+- In the current version the gateway applied all 20,000 positions/s in the three runs, with
+  0 sequence gaps, 0 positions outside a viewport and 0 order violations.
+- Total delivered events fell from 418,971/s without slow clients to about 331,000/s. wsload
+  does not split delivery or latency between fast and slow clients, so how much of the drop
+  is on the slow 20 % was not measured. e2e p95 was 9.0–14.4 ms, against 5.7 ms without slow
   clients. The p99.9 is above 10 s, and the slow clients' positions are included in it.
 - A slow client closed by a ping timeout is a slow client too: its pong waits behind
   250 ms sleeps and a backlog. The close reason is `ping_timeout`, not `slow`, so the
   `slow_clients_disconnected` metric under-counts them.
-- Across the three sizes, one 60 s run each, there was no consistent trend in dropped,
-  coalesced or p99. One possible reason, not tested: a slow client's queue fills up to
-  the number of distinct vehicles in its box, whatever the capacity. Gateway RSS stayed
-  at 233–240 MB. The 4096 default is kept as a starting value; the 10k case above shows
-  the memory bound it lacks.
+- Slow disconnects were higher than in the previous version at all three sizes (38–53
+  against 18–23). The cause was not investigated.
+- Each size was run once for 60 s per version. The p99 order of the three sizes differs
+  between the versions, so these runs do not show that one capacity is better. The 4096
+  default is kept as a starting value.
 
-### Gateway restart with 10,000 connected clients
+### Single gateway restart with 10,000 connected clients
 
-10,000 street clients. 60 s into the run the gateway is restarted. Client policy: wait
-0–250 ms after the disconnect, then retry with backoff from 100 ms doubling to 5 s,
-with jitter.
+Measured with the previous version and one gateway. 10,000 street clients. 60 s into the
+run the gateway is restarted. Client policy: wait 0–250 ms after the disconnect, then retry
+with backoff from 100 ms doubling to 5 s, with jitter.
 
 | How | Gateway unavailable | Clients disconnected | Failed dials | Back and subscribed | Disconnect → subscribed p50 / p95 / p99 / max |
 | --- | --- | --- | --- | --- | --- |
@@ -251,11 +316,10 @@ with jitter.
 | `docker compose kill` + `start` | 5.3 s | 10,000 | 37,746 | 10,000 | 5.5 / 7.0 / 7.3 / 7.5 s |
 
 - Every client came back, with no sequence gaps and no positions outside a viewport.
-- The 5 s reconnect target is not met. Most of the time is the gateway being away
+- With one gateway the 5 s reconnect target is not met. Most of the time is the gateway being away
   (container stop and start), and the rest is the client's backoff after several failed
   dials. In the graceful case the clients probably get the close earlier, at the start
-  of shutdown, and so wait longer. This was not measured separately. A second gateway behind a load balancer would take the reconnects; that is
-  not built.
+  of shutdown, and so wait longer. This was not measured separately.
 - The first kill run is not used: the script started the container before the kill had
   finished, so it never came back. The script now retries the start.
 
@@ -275,7 +339,8 @@ the client library; never delivered when the outage outlasted `-consumer-idle`.
 - 8 GB of RAM: the VM has 7.2 GB in total.
 - A NATS cluster, replicas, and network between machines. Everything ran on one host.
 - Ingest latency with more than one producer.
-- 50,000 WebSocket clients. 10,000 was the largest run, and it did not keep up.
+- 50,000 WebSocket clients. 10,000 was the largest run. It keeps up with street viewports
+  and the 95/5 mix, not with the 80/19/1 mix.
 - WebSocket over the network between machines, and `wss://`. All load ran over Docker's
   bridge on one host, without TLS.
-- More than one gateway.
+- More than two gateways, two gateways inside one 4-CPU budget, and a load balancer failure.

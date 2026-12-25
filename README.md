@@ -12,7 +12,7 @@ Everything so far is in Go. A Rust version of the ingest and indexing path is pl
 |---|---|---|
 | 1 | In-process H3 spatial index and nearest-vehicle queries | Complete |
 | 2 | NATS JetStream ingestion and Istanbul vehicle simulator | Complete |
-| 3 | WebSocket gateway with viewport subscriptions | Built and measured |
+| 3 | WebSocket gateway with viewport subscriptions | Built and measured; 50,000 clients not tested |
 | 4 | Horizontal sharding and multi-node architecture | Planned |
 | 5 | Rust implementation and Go/Rust comparison | Planned |
 
@@ -51,7 +51,7 @@ The ingest service consumes position messages from JetStream and applies them to
 
 The WebSocket gateway keeps its own index, consumes the same position stream, and routes each update to the clients whose subscribed viewport it falls in.
 
-The gateway currently runs as a single process. Multi-node distribution and sharding have not been implemented.
+Gateways share no state, so a second one can run behind a load balancer: each consumes the full position stream and can serve any client. This gives failover, not sharding. Sharding and multi-node operation have not been implemented.
 
 ## Technology stack
 
@@ -80,7 +80,7 @@ The gateway currently runs as a single process. Multi-node distribution and shar
 | `cmd/gateway` | WebSocket gateway |
 | `cmd/loadreport` | Ingestion load measurements |
 | `cmd/wsload` | WebSocket load generator |
-| `deploy` | Docker configuration and load scripts |
+| `deploy` | Docker configuration, HAProxy configuration and load scripts |
 | `docs/adr` | Architecture Decision Records |
 | `BENCHMARKS.md` | Benchmark methodology and results |
 
@@ -185,10 +185,17 @@ bash load.sh ws-1k
 bash load.sh ws-10k
 bash load.sh ws-slow
 bash load.sh ws-restart
+bash load.sh ws-ha
 bash load.sh ws-all
 ```
 
 The gateway accepts WebSocket connections on `:8080/ws`.
+
+To run two gateways behind HAProxy, start the `ha` profile and connect to `:8081/ws`:
+
+```bash
+docker compose --profile ha up -d gateway gateway2 lb
+```
 
 Development tokens are set through `GEOFLEET_WS_TOKENS`. The default Compose token is for local development only. Don't use it in production.
 
@@ -257,6 +264,8 @@ Clients subscribe to rectangular viewports. The gateway turns each viewport into
 
 Each client has a bounded queue keyed by vehicle ID, where a newer update replaces a queued one for the same vehicle. When the queue is full, new position updates are dropped, but `left` events never are. A client whose queue stays full, or whose writes block, is disconnected.
 
+When the gateway falls behind the stream, it writes to clients less often and puts more updates in each message, waiting up to 150 ms between writes. When it catches up, the interval shrinks back to zero. Memory across all clients is bounded by a limit on the total number of tracked vehicle–client pairs and by the Go memory limit.
+
 The gateway does not guarantee that positions published while it was disconnected from NATS will be replayed, or that updates missed across a gateway restart will be recovered.
 
 Authentication currently uses static development tokens and is not production-ready.
@@ -269,9 +278,9 @@ These results come from the current implementation and say nothing about a multi
 |---|---|---|
 | Sustained ingestion | 20,000 positions/s for 10 minutes | Met in the tested single-host setup |
 | Nearest query | p99 below 5 ms | Met in tested scenarios, with known numerical limitations |
-| Position-to-client latency | p99 below 250 ms | Met at 1,000 clients; not met at 10,000 |
+| Position-to-client latency | p99 below 250 ms | Met at 1,000 clients, and at 10,000 with street viewports or 5% district viewports; not met at 10,000 with the wider 80/19/1 mix |
 | Concurrent viewers | 50,000 | Not tested |
-| Gateway recovery | Below 5 seconds | Not met; p99 reconnect was 7.3 s after a kill and 9.6 s after graceful restart |
+| Gateway recovery | Below 5 seconds | Met with two gateways (p99 reconnect 1.9 s); not met with one (7.3 s after a kill, 9.6 s after a graceful restart, previous version) |
 
 ### Index performance
 
@@ -295,10 +304,18 @@ NATS and ingest together used about 0.8 CPU cores. After the ingest process was 
 At 1,000 connected clients:
 
 - Approximately 420,000 vehicle events/s.
-- Producer-to-client p99 latency: 21 ms.
-- p99.9 latency: 58 ms.
+- Producer-to-client p99 latency: 10 ms.
+- p99.9 latency: 43 ms.
 
-At 10,000 clients, the gateway could not sustain the full 20,000 positions/s workload and fell behind.
+At 10,000 clients, with the full 20,000 positions/s workload:
+
+| Viewports | Vehicle events/s | p99 latency | Keeps up |
+|---|---|---|---|
+| All street-sized | 160,000 | 118 ms | Yes |
+| 95% street, 5% district | 784,000 | 155 ms | Yes |
+| 80% street, 19% district, 1% whole city | 2,230,000 | over 10 s | No, it applies about half of the positions |
+
+With 10,000 clients on two gateways, stopping one moved its 5,000 clients to the other within 2.1 seconds. Each gateway had its own 4 CPUs in that test.
 
 NATS and ingest ran in separate containers during these gateway runs, and the whole system used more than the intended 4-vCPU budget. Each reported scenario was run once.
 
@@ -321,7 +338,8 @@ Working notes and milestone checklists are in Turkish, under `docs/notes/` and i
 - [x] WebSocket viewport subscriptions
 - [x] Initial load and failure testing
 - [ ] Stabilize nearest-bound numerical correctness
-- [ ] Improve gateway memory budgeting and recovery
+- [x] Improve gateway memory budgeting and recovery
+- [ ] Serve 10,000 clients with wide viewports, and test 50,000
 - [ ] Horizontal sharding and multi-node operation
 - [ ] Rust ingest and index implementation
 - [ ] Controlled Go/Rust performance comparison

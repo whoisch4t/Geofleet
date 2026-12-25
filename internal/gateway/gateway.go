@@ -39,6 +39,8 @@ type Config struct {
 	MaxPerUser   int
 	ConsumerIdle time.Duration
 	Flush        time.Duration
+	FlushMax     time.Duration
+	MaxMembers   int
 	Tokens       map[string]string
 	Origins      []string
 }
@@ -56,6 +58,8 @@ func Defaults() Config {
 		MaxConns:     20000,
 		MaxPerUser:   20000,
 		ConsumerIdle: 10 * time.Second,
+		FlushMax:     150 * time.Millisecond,
+		MaxMembers:   8_000_000,
 	}
 }
 
@@ -92,9 +96,13 @@ type Gateway struct {
 	ops     chan func()
 	done    chan struct{}
 	subs    map[h3.Cell]*group
-	watch   map[string]map[*client]struct{}
+	watch   map[string]*track
+	serial  uint64
+	members int
 	clients map[*client]struct{}
 	msg     pb.Position
+	pace    *pacer
+	pending uint64
 	mu      sync.Mutex
 	total   int
 	perUser map[string]int
@@ -103,7 +111,7 @@ type Gateway struct {
 }
 
 func New(nc *nats.Conn, cfg Config, r prometheus.Registerer, log *slog.Logger) (*Gateway, error) {
-	if cfg.Queue < 1 || cfg.MaxCells < 1 || cfg.MaxConns < 1 || cfg.MaxPerUser < 1 || len(cfg.Tokens) == 0 {
+	if cfg.Queue < 1 || cfg.MaxCells < 1 || cfg.MaxConns < 1 || cfg.MaxPerUser < 1 || cfg.MaxMembers < 1 || cfg.Flush < 0 || cfg.FlushMax < 0 || len(cfg.Tokens) == 0 {
 		return nil, fmt.Errorf("gateway: invalid config")
 	}
 	idx, err := geo.New(cfg.Res)
@@ -125,10 +133,12 @@ func New(nc *nats.Conn, cfg Config, r prometheus.Registerer, log *slog.Logger) (
 		ops:     make(chan func(), 1024),
 		done:    make(chan struct{}),
 		subs:    map[h3.Cell]*group{},
-		watch:   map[string]map[*client]struct{}{},
+		watch:   map[string]*track{},
 		clients: map[*client]struct{}{},
 		perUser: map[string]int{},
+		pace:    newPacer(cfg.Flush, cfg.FlushMax),
 	}
+	g.m.interval.Set(g.pace.interval().Seconds())
 	nc.SetReconnectHandler(func(c *nats.Conn) {
 		g.m.reconnects.Inc()
 		log.Info("nats reconnected", "url", c.ConnectedUrl())
@@ -160,6 +170,8 @@ func (g *Gateway) Run(ctx context.Context) error {
 
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
+	pace := time.NewTicker(paceEvery)
+	defer pace.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -171,6 +183,10 @@ func (g *Gateway) Run(ctx context.Context) error {
 			f()
 		case now := <-tick.C:
 			g.sweep(now)
+		case <-pace.C:
+			g.pace.adjust(g.backlog())
+			g.pending = 0
+			g.m.interval.Set(g.pace.interval().Seconds())
 		}
 	}
 }
@@ -222,6 +238,7 @@ func (g *Gateway) position(m jetstream.Msg) {
 		return
 	}
 	if meta, err := m.Metadata(); err == nil {
+		g.pending = meta.NumPending
 		g.m.stage.WithLabelValues("publish_to_store").Observe(meta.Timestamp.Sub(p.Time).Seconds())
 		g.m.stage.WithLabelValues("store_to_gateway").Observe(start.Sub(meta.Timestamp).Seconds())
 	}
@@ -231,38 +248,49 @@ func (g *Gateway) position(m jetstream.Msg) {
 	}
 	g.m.positions.WithLabelValues("applied").Inc()
 
-	for c := range g.watch[p.ID] {
-		if !c.box.has(p.Lat, p.Lng) {
-			g.put(c, p.ID, event{frag: leftFrag(p.ID), left: true, recv: start}, start)
-			g.leave(c, p.ID)
-		}
-	}
-	var frag []byte
-	if s := g.subs[g.cell(p.Lat, p.Lng)]; s != nil {
-		for i := range s.boxes {
-			if !s.boxes[i].has(p.Lat, p.Lng) {
+	g.serial++
+	var here, gone *event
+	if t := g.watch[p.ID]; t != nil {
+		for i := 0; i < len(t.links); {
+			e := t.links[i]
+			if !e.c.box.has(p.Lat, p.Lng) {
+				if gone == nil {
+					gone = &event{frag: leftFrag(p.ID), left: true, recv: start}
+				}
+				g.put(e, gone, start)
+				g.leave(e)
 				continue
 			}
-			if frag == nil {
-				frag = posFrag(p)
+			if here == nil {
+				here = &event{frag: posFrag(p), recv: start}
 			}
-			c := s.cs[i]
-			if g.put(c, p.ID, event{frag: frag, recv: start}, start) {
-				g.join(c, p.ID)
+			e.c.mark = g.serial
+			g.put(e, here, start)
+			i++
+		}
+	}
+	if s := g.subs[g.cell(p.Lat, p.Lng)]; s != nil {
+		for i := range s.boxes {
+			if !s.boxes[i].has(p.Lat, p.Lng) || s.cs[i].mark == g.serial {
+				continue
 			}
+			if here == nil {
+				here = &event{frag: posFrag(p), recv: start}
+			}
+			g.enter(s.cs[i], p.ID, here, start)
 		}
 	}
 	g.m.broadcast.Observe(time.Since(start).Seconds())
 }
 
-func (g *Gateway) put(c *client, id string, ev event, now time.Time) bool {
-	switch c.q.put(id, ev, now) {
+func (g *Gateway) put(e *entry, ev *event, now time.Time) bool {
+	switch e.c.q.put(e, ev, now) {
 	case coalesced:
 		g.m.coalesced.Inc()
 	case dropped:
 		g.m.dropped.Inc()
-		if c.q.stalled(now, g.cfg.Stall) {
-			g.slow(c, "queue full for too long")
+		if e.c.q.stalled(now, g.cfg.Stall) {
+			g.slow(e.c, "queue full for too long")
 		}
 		return false
 	}
@@ -285,14 +313,18 @@ func (g *Gateway) sweep(now time.Time) {
 	}
 	g.m.queued.Set(float64(total))
 	g.m.cells.Set(float64(len(g.subs)))
+	g.m.members.Set(float64(g.members))
+}
+
+func (g *Gateway) Closing() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.closing
 }
 
 func (g *Gateway) add(c *client) {
 	g.clients[c] = struct{}{}
-	g.mu.Lock()
-	closing := g.closing
-	g.mu.Unlock()
-	if closing {
+	if g.Closing() {
 		c.close(websocket.StatusGoingAway, "gateway shutting down", "shutdown")
 	}
 }
@@ -301,8 +333,8 @@ func (g *Gateway) remove(c *client) {
 	for _, cell := range c.cells {
 		g.unsub(cell, c)
 	}
-	for id := range c.members {
-		g.leave(c, id)
+	for len(c.members) > 0 {
+		g.leave(c.members[len(c.members)-1])
 	}
 	c.cells = nil
 	delete(g.clients, c)
@@ -349,20 +381,24 @@ func (g *Gateway) subscribe(c *client, id *uint64, box Box) {
 	c.cells, c.box = cells, box
 
 	now := time.Now()
-	for vid := range c.members {
-		if p, ok := g.idx.Get(vid); !ok || !box.has(p.Lat, p.Lng) {
-			g.put(c, vid, event{frag: leftFrag(vid), left: true, recv: now}, now)
-			g.leave(c, vid)
+	g.serial++
+	for i := 0; i < len(c.members); {
+		e := c.members[i]
+		if p, ok := g.idx.Get(e.t.id); !ok || !box.has(p.Lat, p.Lng) {
+			g.put(e, &event{frag: leftFrag(e.t.id), left: true, recv: now}, now)
+			g.leave(e)
+			continue
 		}
+		e.t.mark = g.serial
+		i++
 	}
 	snap, lost := 0, 0
 	for _, cell := range cells {
 		g.idx.Each(cell, func(p geo.Position) {
-			if _, ok := c.members[p.ID]; ok || !box.has(p.Lat, p.Lng) {
+			if t := g.watch[p.ID]; !box.has(p.Lat, p.Lng) || t != nil && t.mark == g.serial {
 				return
 			}
-			if g.put(c, p.ID, event{frag: posFrag(p), recv: now}, now) {
-				g.join(c, p.ID)
+			if g.enter(c, p.ID, &event{frag: posFrag(p), recv: now}, now) {
 				snap++
 			} else {
 				lost++
@@ -446,7 +482,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(readLimit)
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &client{g: g, conn: conn, user: user, q: newQueue(g.cfg.Queue), ctx: ctx, cancel: cancel, members: map[string]struct{}{}}
+	c := &client{g: g, conn: conn, user: user, q: newQueue(g.cfg.Queue), ctx: ctx, cancel: cancel}
 	if !g.do(func() { g.add(c) }) {
 		c.close(websocket.StatusGoingAway, "gateway shutting down", "shutdown")
 		return
@@ -474,7 +510,8 @@ type client struct {
 	once    sync.Once
 	box     Box
 	cells   []h3.Cell
-	members map[string]struct{}
+	members []*entry
+	mark    uint64
 }
 
 func (c *client) close(code websocket.StatusCode, why, reason string) bool {
@@ -575,8 +612,6 @@ func (c *client) heartbeat() {
 }
 
 func (c *client) writer() {
-	var items []item
-	var buf []byte
 	var seq uint64
 	var last time.Time
 	hold := time.NewTimer(0)
@@ -588,54 +623,78 @@ func (c *client) writer() {
 			return
 		case <-c.q.signal:
 		}
-		if d := c.g.cfg.Flush - time.Since(last); d > 0 {
+		if d := c.g.pace.interval() - time.Since(last); d > 0 && !c.q.frameReady() {
 			hold.Reset(d)
 			select {
 			case <-c.ctx.Done():
 				return
 			case <-hold.C:
+			case <-c.q.full:
 			}
 		}
 		last = time.Now()
-		for {
-			var ctrl []reply
-			var lost int
-			ctrl, items, lost = c.q.take(items[:0], 4*frameMax)
-			if len(ctrl) == 0 && len(items) == 0 {
-				break
-			}
-			for _, r := range ctrl {
-				seq++
-				r.Seq = seq
-				b, err := json.Marshal(r)
-				if err != nil {
-					c.g.log.Error("encode reply", "err", err)
-					continue
-				}
-				if !c.write(b) {
-					return
-				}
-			}
-			if len(items) > 0 {
-				c.g.m.queueSize.Observe(float64(len(items)))
-			}
-			for len(items) > 0 {
-				seq++
-				now := time.Now()
-				var n int
-				buf, n = pack(buf[:0], items, seq, now.UnixNano(), lost)
-				lost = 0
-				for _, it := range items[:n] {
-					c.g.m.stage.WithLabelValues("gateway_queue").Observe(now.Sub(it.recv).Seconds())
-				}
-				items = items[n:]
-				if !c.write(buf) {
-					return
-				}
-				c.g.m.delivered.Add(float64(n))
-			}
+		if !c.drain(&seq) {
+			return
 		}
 	}
+}
+
+type scratch struct {
+	items []item
+	buf   []byte
+}
+
+var scratches = sync.Pool{New: func() any { return &scratch{items: make([]item, 0, frameMax)} }}
+
+func (c *client) drain(seq *uint64) bool {
+	for {
+		more, ok := c.batch(seq)
+		if !ok || !more {
+			return ok
+		}
+	}
+}
+
+func (c *client) batch(seq *uint64) (more, ok bool) {
+	w := scratches.Get().(*scratch)
+	defer func() {
+		clear(w.items)
+		scratches.Put(w)
+	}()
+	var ctrl []reply
+	var lost int
+	ctrl, w.items, lost = c.q.take(w.items[:0], frameMax)
+	for _, r := range ctrl {
+		*seq++
+		r.Seq = *seq
+		b, err := json.Marshal(r)
+		if err != nil {
+			c.g.log.Error("encode reply", "err", err)
+			continue
+		}
+		if !c.write(b) {
+			return false, false
+		}
+	}
+	if len(w.items) > 0 {
+		c.g.m.queueSize.Observe(float64(len(w.items)))
+	}
+	for items := w.items; len(items) > 0; {
+		*seq++
+		now := time.Now()
+		var n int
+		w.buf, n = pack(w.buf[:0], items, *seq, now.UnixNano(), lost)
+		lost = 0
+		for _, it := range items[:n] {
+			c.g.m.queueStage.Observe(now.Sub(it.recv).Seconds())
+		}
+		items = items[n:]
+		if !c.write(w.buf) {
+			return false, false
+		}
+		c.g.m.delivered.Add(float64(n))
+	}
+	return len(w.items) == frameMax, true
 }
 
 func (c *client) write(b []byte) bool {

@@ -13,23 +13,39 @@ type event struct {
 
 type item struct {
 	id string
-	event
+	*event
+}
+
+type track struct {
+	id    string
+	links []*entry
+	mark  uint64
+}
+
+type entry struct {
+	c    *client
+	t    *track
+	ev   *event
+	slot uint32
+	pos  uint32
 }
 
 type queue struct {
 	mu        sync.Mutex
 	limit     int
-	items     map[string]event
-	order     []string
+	n         int
+	order     []*entry
 	head      int
+	lefts     map[string]*entry
 	ctrl      []reply
 	dropped   int
 	fullSince time.Time
 	signal    chan struct{}
+	full      chan struct{}
 }
 
 func newQueue(limit int) *queue {
-	return &queue{limit: limit, items: map[string]event{}, signal: make(chan struct{}, 1)}
+	return &queue{limit: limit, lefts: map[string]*entry{}, signal: make(chan struct{}, 1), full: make(chan struct{}, 1)}
 }
 
 func (q *queue) wake() {
@@ -47,24 +63,53 @@ const (
 	dropped
 )
 
-func (q *queue) put(id string, ev event, now time.Time) outcome {
+func (q *queue) put(e *entry, ev *event, now time.Time) outcome {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if _, ok := q.items[id]; ok {
-		q.items[id] = ev
-		return coalesced
-	}
-	if !ev.left && len(q.items) >= q.limit {
+	if e.ev == nil && !ev.left && q.n >= q.limit {
 		q.dropped++
 		if q.fullSince.IsZero() {
 			q.fullSince = now
 		}
 		return dropped
 	}
-	q.items[id] = ev
-	q.order = append(q.order, id)
+	was := e.ev
+	e.ev = ev
+	switch {
+	case ev.left:
+		q.lefts[e.t.id] = e
+	case was != nil && was.left:
+		delete(q.lefts, e.t.id)
+	}
+	if was != nil {
+		return coalesced
+	}
+	q.order = append(q.order, e)
+	q.n++
 	q.wake()
+	if q.n == min(frameMax, q.limit) {
+		select {
+		case q.full <- struct{}{}:
+		default:
+		}
+	}
 	return queued
+}
+
+func (q *queue) leaving(t *track) *entry {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	e := q.lefts[t.id]
+	if e != nil {
+		e.t = t
+	}
+	return e
+}
+
+func (q *queue) lose() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.dropped++
 }
 
 func (q *queue) control(r reply, max int) bool {
@@ -87,7 +132,15 @@ func (q *queue) stalled(now time.Time, after time.Duration) bool {
 func (q *queue) size() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return len(q.items)
+	return q.n
+}
+
+func (q *queue) frameReady() bool {
+	select {
+	case <-q.full:
+	default:
+	}
+	return q.size() >= min(frameMax, q.limit)
 }
 
 func (q *queue) take(dst []item, max int) ([]reply, []item, int) {
@@ -96,17 +149,25 @@ func (q *queue) take(dst []item, max int) ([]reply, []item, int) {
 	ctrl := q.ctrl
 	q.ctrl = nil
 	for len(dst) < max && q.head < len(q.order) {
-		id := q.order[q.head]
-		q.order[q.head] = ""
+		e := q.order[q.head]
+		q.order[q.head] = nil
 		q.head++
-		dst = append(dst, item{id: id, event: q.items[id]})
-		delete(q.items, id)
+		q.n--
+		if e.ev.left {
+			delete(q.lefts, e.t.id)
+		}
+		dst = append(dst, item{id: e.t.id, event: e.ev})
+		e.ev = nil
 	}
-	if q.head > 1024 && q.head*2 > len(q.order) {
-		q.order = append(q.order[:0], q.order[q.head:]...)
-		q.head = 0
+	switch {
+	case q.head == len(q.order):
+		q.order, q.head = q.order[:0], 0
+	case q.head > 1024 && q.head*2 > len(q.order):
+		n := copy(q.order, q.order[q.head:])
+		clear(q.order[n:])
+		q.order, q.head = q.order[:n], 0
 	}
-	if len(q.items) < q.limit {
+	if q.n < q.limit {
 		q.fullSince = time.Time{}
 	}
 	d := 0

@@ -1,5 +1,7 @@
 package gateway
 
+import "time"
+
 type group struct {
 	boxes []Box
 	cs    []*client
@@ -29,22 +31,47 @@ func (s *group) del(c *client) {
 	delete(s.at, c)
 }
 
-func (g *Gateway) join(c *client, id string) {
-	c.members[id] = struct{}{}
-	w := g.watch[id]
-	if w == nil {
-		w = map[*client]struct{}{}
-		g.watch[id] = w
+func (g *Gateway) enter(c *client, id string, ev *event, now time.Time) bool {
+	if g.members >= g.cfg.MaxMembers {
+		g.m.dropped.Inc()
+		c.q.lose()
+		return false
 	}
-	w[c] = struct{}{}
+	t := g.watch[id]
+	if t == nil {
+		t = &track{id: id}
+	}
+	e := c.q.leaving(t)
+	if e == nil {
+		e = &entry{c: c, t: t}
+	}
+	if !g.put(e, ev, now) {
+		return false
+	}
+	if len(t.links) == 0 {
+		g.watch[id] = t
+	}
+	e.slot, e.pos = uint32(len(t.links)), uint32(len(c.members))
+	t.links = append(t.links, e)
+	c.members = append(c.members, e)
+	g.members++
+	return true
 }
 
-func (g *Gateway) leave(c *client, id string) {
-	delete(c.members, id)
-	if w := g.watch[id]; w != nil {
-		delete(w, c)
-		if len(w) == 0 {
-			delete(g.watch, id)
-		}
+func (g *Gateway) leave(e *entry) {
+	t, c := e.t, e.c
+	last := len(t.links) - 1
+	t.links[e.slot] = t.links[last]
+	t.links[e.slot].slot = e.slot
+	t.links[last] = nil
+	t.links = t.links[:last]
+	if last == 0 {
+		delete(g.watch, t.id)
 	}
+	last = len(c.members) - 1
+	c.members[e.pos] = c.members[last]
+	c.members[e.pos].pos = e.pos
+	c.members[last] = nil
+	c.members = c.members[:last]
+	g.members--
 }

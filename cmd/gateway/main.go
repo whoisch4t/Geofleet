@@ -31,6 +31,7 @@ func main() {
 	flag.IntVar(&d.Res, "res", d.Res, "H3 resolution of subscriptions and of the gateway index")
 	flag.IntVar(&d.MaxCells, "max-cells", d.MaxCells, "maximum cells in one viewport")
 	flag.IntVar(&d.Queue, "queue", d.Queue, "outbound queue capacity per client, in vehicles")
+	flag.IntVar(&d.MaxMembers, "max-members", d.MaxMembers, "maximum vehicles tracked inside viewports, summed over all clients")
 	flag.DurationVar(&d.Stall, "stall", d.Stall, "close a client whose queue stays full this long")
 	flag.DurationVar(&d.WriteTimeout, "write-timeout", d.WriteTimeout, "close a client whose frame write blocks this long")
 	flag.DurationVar(&d.Idle, "idle", d.Idle, "close a client that sends nothing for this long")
@@ -40,6 +41,7 @@ func main() {
 	flag.IntVar(&d.MaxPerUser, "max-conns-per-user", d.MaxPerUser, "maximum connections per token")
 	flag.DurationVar(&d.ConsumerIdle, "consumer-idle", d.ConsumerIdle, "inactive threshold of the ordered consumer")
 	flag.DurationVar(&d.Flush, "flush", d.Flush, "minimum time between two writes to one client, 0 to write as soon as events are queued")
+	flag.DurationVar(&d.FlushMax, "flush-max", d.FlushMax, "largest value the write interval may grow to while the gateway is behind the stream, 0 to keep it at -flush")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -85,6 +87,10 @@ func run(log *slog.Logger, url, addr, metrics, cert, key string, cfg gateway.Con
 			http.Error(w, "nats disconnected", http.StatusServiceUnavailable)
 			return
 		}
+		if g.Closing() {
+			http.Error(w, "shutting down", http.StatusServiceUnavailable)
+			return
+		}
 		w.Write([]byte("ok\n"))
 	})
 	ms := &http.Server{Addr: metrics, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
@@ -112,7 +118,7 @@ func run(log *slog.Logger, url, addr, metrics, cert, key string, cfg gateway.Con
 	defer ms.Close()
 	defer ws.Close()
 
-	log.Info("gateway running", "nats", url, "addr", addr, "tls", cert != "", "http", metrics, "users", len(cfg.Tokens), "res", cfg.Res, "queue", cfg.Queue, "flush", cfg.Flush)
+	log.Info("gateway running", "nats", url, "addr", addr, "tls", cert != "", "http", metrics, "users", len(cfg.Tokens), "res", cfg.Res, "queue", cfg.Queue, "flush", cfg.Flush, "flush-max", cfg.FlushMax)
 	err = g.Run(ctx)
 	log.Info("gateway closed all connections")
 	return err

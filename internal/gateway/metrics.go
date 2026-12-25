@@ -17,6 +17,9 @@ type metrics struct {
 	broadcast  prometheus.Histogram
 	write      prometheus.Histogram
 	cells      prometheus.Gauge
+	interval   prometheus.Gauge
+	members    prometheus.Gauge
+	queueStage prometheus.Observer
 	reconnects prometheus.Counter
 	positions  *prometheus.CounterVec
 	stage      *prometheus.HistogramVec
@@ -72,6 +75,12 @@ func newMetrics(r prometheus.Registerer) *metrics {
 		cells: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "geofleet_ws_subscription_cells", Help: "Distinct H3 cells with at least one subscribed client.",
 		}),
+		interval: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "geofleet_ws_write_interval_seconds", Help: "Current minimum time between two writes to one client.",
+		}),
+		members: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "geofleet_ws_members", Help: "Vehicles inside a client's viewport, summed over all clients, sampled every second.",
+		}),
 		reconnects: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "geofleet_ws_nats_reconnects_total", Help: "Reconnections of the gateway's NATS connection.",
 		}),
@@ -89,8 +98,9 @@ func newMetrics(r prometheus.Registerer) *metrics {
 			Name: "geofleet_ws_connections_closed_total", Help: "Closed connections, by reason.",
 		}, []string{"reason"}),
 	}
+	m.queueStage = m.stage.WithLabelValues("gateway_queue")
 	r.MustRegister(m.active, m.conns, m.refused, m.sent, m.delivered, m.received, m.dropped,
-		m.coalesced, m.slow, m.queueSize, m.queued, m.broadcast, m.write, m.cells, m.reconnects,
+		m.coalesced, m.slow, m.queueSize, m.queued, m.broadcast, m.write, m.cells, m.interval, m.members, m.reconnects,
 		m.positions, m.stage, m.requests, m.closed)
 	return m
 }

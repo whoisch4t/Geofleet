@@ -173,6 +173,13 @@ the vehicle in the membership set of every subscriber of the old and the new cel
 alone kept the broadcast loop at 100 % of one core and let it fall behind the stream
 (profile and numbers in BENCHMARKS.md).
 
+One membership is one 32-byte record. It sits in the vehicle's list and in the client's
+list, knows its slot in both, and is also what the client's queue holds. Applying a
+position to a vehicle's existing members therefore needs no lookup by ID. An earlier
+version kept a map per client, a map per vehicle and a map per queue; under 10,000 clients
+with 5 % district viewports, hashing vehicle IDs for them was about 70 % of the loop's
+time.
+
 On a viewport change the gateway computes the new cover, removes the client from cells it
 no longer covers, and walks the vehicles of the new cover with `Each`. Members outside the
 new box get `left`. Vehicles inside the new box that are not members get `position`.
@@ -201,23 +208,52 @@ Each client has one queue keyed by vehicle ID, in the order the IDs were first q
   not be delivered either: the gateway closes the TCP connection without one. Both count
   in `slow_clients_disconnected`, and the close reason metric records `slow`.
 
-The limit is per client: there is no bound on the total across clients. At 10,000
-clients under overload the gateway reached its 2 GB memory limit (BENCHMARKS.md). This is
-an open defect, and a global budget is the proposed fix. The 4096 default is a starting
-value. It bounds memory per client: an estimated 4096 × 160 B ≈ 0.6 MB with typical IDs,
-more with long IDs (up to about 770 B per entry, see the wire protocol limits). This was
-not measured. BENCHMARKS.md tests the capacity against client read rates.
+**Total memory.** The queue limit is per client. Two more bounds apply to the process:
+
+- `-max-members` (default 8,000,000) caps the memberships summed over all clients. Above
+  it, a vehicle that is not yet a member of a client is not sent to it. The position counts
+  as `dropped`, the client is told so in the `dropped` field, and the next position of that
+  vehicle is tried again. Vehicles that are already members are not affected.
+- `GOMEMLIMIT` (1700 MiB in `compose.yaml`, for a 2 GB container) makes the Go runtime
+  collect garbage before the container limit is reached. Without it the heap may grow to
+  twice its live size.
+
+Event payloads are shared: all clients that receive a position point to the same bytes.
+Write buffers come from a pool and are held only while a client is being written to.
+
+The 4096 default is a starting
+value. It bounds how many vehicles wait for one client. BENCHMARKS.md tests the capacity against client read rates.
 
 Every client has exactly one writer goroutine. The broadcast loop only enqueues and
 signals. It never writes to a socket and never waits for a client.
 
 **Write interval** (`-flush`, default 0). Each write is one system call, and in the
 profiled 10,000-client run those calls were about half of the gateway's CPU. With
-`-flush d` a writer writes to its client at most once every `d`, and everything queued in
+`-flush d` a writer waits until `d` has passed since its last write, and everything queued in
 between goes into that message.
 It adds up to `d` of latency per position and lowers the number of writes for every
-client that receives more than one event per `d`. The default keeps the lowest latency.
-At 10,000 clients `-flush 100ms` changed little (BENCHMARKS.md).
+client that receives more than one event per `d`. The default keeps the lowest latency
+while the gateway keeps up.
+
+`-flush` is the lower bound. While the gateway is behind the stream, the interval grows up
+to `-flush-max` (default 150 ms; 0, or a value below `-flush`, keeps it fixed at `-flush`).
+All clients share one interval:
+
+- Every 100 ms the broadcast loop reads its backlog: messages waiting in its channel plus
+  the pending count JetStream reported with the last message. This is a count, not a
+  latency, so it does not depend on synchronised clocks.
+- Backlog ≥ 1024 messages (about 50 ms at 20,000/s): the interval doubles, from at least
+  25 ms. Backlog < 256: it shrinks by 1 ms. In between it stays.
+- It opens fast and closes slowly (150 ms to 0 takes 15 s), because closing too far makes
+  the gateway fall behind again. At a steady overload it therefore moves in a sawtooth
+  below `-flush-max`.
+
+A writer stops waiting as soon as a full message (256 vehicles) is queued: waiting longer
+saves no write, and at 150 ms a client that watches the whole city would fill its queue
+and lose positions. So such a client is written to more often than once per interval.
+
+The current value is the metric `geofleet_ws_write_interval_seconds`. The interval only
+saves writes. It does not help when the broadcast loop itself is the limit.
 
 ## Wire protocol (version 1)
 
@@ -284,8 +320,19 @@ Server to client:
 - `-max-conns` (total) and `-max-conns-per-user`. Above them the upgrade is refused with
   503 or 429.
 - On SIGTERM the gateway stops accepting, closes every connection with status 1001
-  (going away), waits for the writers, and exits. Clients reconnect to this one when it is
-  back; there is only one gateway so far. State on the new connection starts from a new snapshot.
+  (going away), waits for the writers, and exits. While it shuts down, `/healthz` answers
+  503. State on a new connection starts from a new snapshot.
+
+## Two gateways
+
+Gateways share no state: each has its own ordered consumer and its own index, so any client
+can connect to any gateway. `docker compose --profile ha` starts a second gateway and
+HAProxy (`deploy/haproxy.cfg`), which balances by open connections, checks `/healthz` every
+250 ms, and retries a refused or 503 upgrade on the other gateway. When one gateway stops,
+its clients reconnect to the other. Each gateway must have the capacity for all clients.
+
+- Clients do not move back when a gateway returns. It fills up again with new connections.
+- The load balancer itself is a single instance here.
 
 ## Latency stages
 

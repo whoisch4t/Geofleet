@@ -41,6 +41,7 @@ services:
     command: ["gateway", "-nats", "nats://nats:4222", "-queue", "${WS_QUEUE:-4096}", "-flush", "${WS_FLUSH:-0s}"]
     environment:
       GEOFLEET_WS_TOKENS: "load:${WS_TOKEN:-dev-only-token-0001}"
+      GOMEMLIMIT: 1700MiB
     ports: ["8080:8080", "9103:9103"]
     depends_on: [ingest]
     restart: on-failure
@@ -48,6 +49,19 @@ services:
     ulimits: { nofile: 65536 }
     cpus: 4
     mem_limit: 2g
+
+  gateway2:
+    extends: { service: gateway }
+    profiles: [ha]
+    ports: !override ["9104:9103"]
+
+  lb:
+    image: haproxy:3.2-alpine
+    profiles: [ha]
+    ports: ["8081:8080"]
+    volumes: ["./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro"]
+    depends_on: [gateway, gateway2]
+    ulimits: { nofile: 65536 }
 
   wsload:
     image: geofleet:dev
